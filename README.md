@@ -16,10 +16,10 @@ curl http://localhost:8080/health
 
 # Smoke test: ingest + cross-session recall
 curl -X POST http://localhost:8080/turns -H 'Content-Type: application/json' \
-  -d '{"session_id":"s1","user_id":"u1","messages":[{"role":"user","content":"I work at Notion as a PM"}]}'
+  -d '{"session_id":"s1","user_id":"u1","messages":[{"role":"user","content":"I work at Notion as a PM"}],"timestamp":"2025-03-15T10:30:00Z","metadata":{}}'
 
 curl -X POST http://localhost:8080/recall -H 'Content-Type: application/json' \
-  -d '{"session_id":"s2","user_id":"u1","query":"Where does the user work?"}'
+  -d '{"session_id":"s2","user_id":"u1","query":"Where does the user work?","max_tokens":512}'
 
 # Run tests and eval
 docker compose exec app pytest -x tests/
@@ -54,70 +54,100 @@ graph TB
     HYBRID --> MEM_T
 ```
 
-## API Contract
+Single FastAPI process backed by one Postgres instance. The ingest path (left) runs synchronously: persist the raw turn, extract structured memories via LLM, embed them, check for supersession against existing facts, and insert. The recall path (right) rewrites the query, runs hybrid retrieval (dense + lexical), fuses via RRF, reranks with an LLM judge, and assembles context under a token budget.
 
-| Method | Path | Status | Description |
-|--------|------|--------|-------------|
-| GET | `/health` | 200 | Liveness/readiness check |
-| POST | `/turns` | 201 | Ingest turn, extract memories synchronously |
-| POST | `/recall` | 200 | Retrieve context with hybrid search + reranking |
-| POST | `/search` | 200 | Structured memory search |
-| GET | `/users/{id}/memories` | 200 | List all memories with supersession chain |
-| DELETE | `/sessions/{id}` | 204 | Delete session data |
-| DELETE | `/users/{id}` | 204 | Delete user data |
+## Backing Store Choice
 
-**Cold-session rule:** `/recall` returns `{"context":"","citations":[]}` for unknown users. Never an error.
+**PostgreSQL 16 + pgvector + tsvector.** One database does everything: pgvector handles dense vector similarity (HNSW index, 1536-dim embeddings), tsvector handles lexical/BM25-style retrieval (GIN index), and relational tables handle the supersession chain with foreign keys. No Redis, no Qdrant, no external vector store.
 
-**Cross-session scoping:** User-scoped facts (employment, location, pets) are returned across all sessions. Session-scoped facts (debugging context) stay within their session.
-
-## Design Decisions
-
-**Single Postgres for everything.** pgvector handles dense retrieval, tsvector handles lexical, and relational tables handle the supersession chain. No Redis, no Qdrant, no external vector store. One database means one consistency boundary, one backup, one connection pool. Inspectable and defensible.
-
-**Structured extraction, not raw chunks.** Every memory is a typed triple: `(subject, predicate, value)` with confidence, evidence, and scope. This is the core differentiator from "store embeddings of message chunks." The `/users/{id}/memories` endpoint returns clean rows a human reviewer can audit.
-
-**LLM arbiter for supersession.** Exact predicate matching misses cases like "works_at" vs "started_job_at." The arbiter (one Haiku call) decides supersede/coexist/merge. Old facts are marked `active=false` with a `supersedes` chain — never deleted.
-
-**Hybrid retrieval + RRF.** Dense cosine handles semantic similarity; lexical tsvector handles exact keyword matches (names, places). RRF fusion gives the best of both without tuning weights.
-
-**Query rewriting for multi-hop.** "What city does the user with the dog named Biscuit live in?" decomposes into `["pet name Biscuit", "user residence city"]`, each running independent hybrid retrieval before fusion.
-
-**Token-budget context assembly.** Priority: (1) user-scoped facts with supersession history inline, (2) query-relevant memories, (3) recent session turns. tiktoken enforces the budget.
+Why not a dedicated vector DB? For this scale (single user, a few concurrent sessions), Postgres is sufficient and eliminates an entire consistency boundary. One database means one backup, one connection pool, one place to debug. The tradeoff is that a dedicated vector DB would scale better horizontally — but §12 says that's out of scope.
 
 ## Extraction Pipeline
 
 On every `POST /turns`:
 
-1. **Persist** raw turn (always, for citation and audit)
-2. **Extract** via Haiku 4.5 with `tool_use` — forces structured JSON output with type, predicate, value, confidence, evidence, scope
+1. **Persist** raw turn (always, for citation and audit trail)
+2. **Extract** via Claude Haiku 4.5 with `tool_use` — forces structured JSON output with type, subject, predicate, value, confidence, evidence, scope
 3. **Embed** each memory as `"{predicate}: {value}"` via OpenAI text-embedding-3-small
-4. **Supersession check** — find candidates (same user, same subject, matching predicate or >0.80 cosine similarity), then LLM arbiter decides relationship
+4. **Supersession check** — find candidates (same user, same subject, matching predicate or >0.80 cosine similarity), then LLM arbiter decides the relationship
 5. **Insert** with tsvector populated for lexical search
 
-Implicit facts are caught: "walking Biscuit before my standup at Notion" extracts `has_pet=Biscuit`, `works_at=Notion`, `lives_in=Brooklyn`.
+**What we extract:** Personal facts (employment, location, family, pets), preferences and opinions, corrections ("sorry, I meant X"), implicit facts ("walking Biscuit this morning" → has_pet=Biscuit, implied routine). Each memory is a typed triple `(subject, predicate, value)` with confidence score and exact evidence quote.
+
+**What we miss:** We don't summarize conversation arcs or derive higher-order patterns ("user tends to ask about X when stressed"). We also don't extract temporal qualifiers well — "I used to work at Stripe" gets the right predicate but the confidence/scope distinction is imperfect.
+
+## Recall Strategy
+
+`POST /recall` runs a 5-step pipeline:
+
+1. **Query rewriting** — one Haiku call decomposes multi-hop queries into 1-3 sub-queries. "What city does the user with the dog named Biscuit live in?" becomes `["pet name Biscuit", "user residence city"]`.
+2. **Multi-query hybrid retrieval** — each sub-query runs both dense (pgvector cosine, top-30) and lexical (tsvector ts_rank_cd, top-30) retrieval with cross-session scoping: `(scope='user' OR session_id=request.session_id)`.
+3. **RRF fusion** — Reciprocal Rank Fusion (k=60) merges all ranked lists into a single ordering.
+4. **LLM reranking** — Haiku scores the top-20 memories 0-10 for query relevance. Anything below 2 is dropped (noise rejection).
+5. **Context assembly** — token budget (tiktoken, cl100k_base) with priority ordering: (1) user-scoped facts with supersession history inline, (2) query-relevant memories from reranking, (3) recent session turns if budget remains.
+
+When budget is tight, user-scoped facts always win. These are the stable facts a follow-up question most likely depends on. Query-relevant memories come next because they're what the reranker identified as directly useful. Recent turns are lowest priority — they provide conversational continuity but are the first to be cut.
+
+## Fact Evolution
+
+**Contradiction handling:** When a new memory is extracted (e.g., `works_at=Notion`), the supersession check finds candidates with matching predicates or high embedding similarity (>0.80). An LLM arbiter then decides:
+- **Supersede:** new fact replaces old ("works at Stripe" → "works at Notion"). Old row set `active=false`, new row's `supersedes` field links to the old ID.
+- **Coexist:** both are simultaneously true ("has_pet=Biscuit" and "has_pet=Whiskers" — user has two pets).
+- **Merge:** same fact restated — skip insertion.
+
+The supersession chain is walkable via `/users/{id}/memories` and surfaced inline in `/recall` context: "Works at Notion (updated 2025-03-15; previously works at: Stripe)".
+
+**In-turn corrections:** "I work at Stripe — sorry, I meant Notion" — the extraction prompt emits only the corrected fact with `is_correction_of_previous=true`, which triggers supersession of any matching existing memory.
+
+**Opinion evolution:** Gradual opinion shifts ("I love TypeScript" → "TypeScript generics are annoying" → "TypeScript is fine for big projects") are handled via the arbiter's coexist/supersede logic. For single-valued opinions (one clear stance), the arbiter supersedes. For nuanced evolution, both may coexist as separate opinion-type memories. This is a known limitation — we don't synthesize opinion arcs into summaries. A future improvement would be an opinion-merging step that consolidates coexisting opinions into a single nuanced statement.
+
+## Tradeoffs
+
+**Optimized for:** Extraction quality, recall precision, and defensibility in review. Every memory is structured, typed, and traceable to its source turn.
+
+**Gave up:** Latency. The recall path makes 3 Haiku calls (rewriter + reranker + embedding) per request, pushing p95 to ~4 seconds. This is well under the 60-second timeout but slower than a pure vector lookup. For production, the rewriter and reranker could be replaced with a fine-tuned small model or cached.
+
+**Gave up:** Horizontal scalability. Single Postgres, single FastAPI worker. Fine for the eval's scale; would need connection pooling (PgBouncer) and read replicas for production traffic.
+
+**Gave up:** Offline extraction. Everything is synchronous in the `/turns` request path. This means ingestion takes 3-8 seconds (LLM calls). An async queue would improve `/turns` latency but violate the synchronous correctness constraint.
 
 ## Failure Modes
 
 - **LLM extraction fails:** Turn is still persisted (raw data preserved). `/turns` returns 201. Extraction errors are logged. Next turn can still extract.
-- **Embedding API down:** `/turns` fails the extraction step but raw turn is saved. `/recall` returns empty context (no embedding to query with).
+- **Embedding API down:** Extraction step fails but raw turn is saved. `/recall` returns empty context (no embedding to query with).
 - **Arbiter returns nonsense:** Falls back to "coexist" — safe default that never loses data.
 - **Reranker fails:** Falls back to RRF ordering — still good retrieval, just not LLM-curated.
 - **Query rewriter fails:** Uses the original query as-is — still runs hybrid retrieval.
+- **No data / cold session:** Returns `{"context": "", "citations": []}` — never errors.
 - **Oversize request:** 413 via middleware (1MB limit).
 - **Bad auth:** 401 if `MEMORY_AUTH_TOKEN` is set and header doesn't match.
+- **Missing API keys:** Extraction and embedding calls fail; turns are persisted but no memories extracted. Service stays up.
 
-## Testing
+## How to Run the Tests
 
-- `tests/test_contract.py` — 17 tests covering every endpoint shape, status code, and error case
-- `tests/test_smoke_higgsfield.py` — 5 tests replicating the challenge smoke test including cross-session recall
-- `tests/eval.py` — 5 scenarios (13 probes) measuring recall@5, supersession correctness, noise rejection, latency
-- `fixtures/scenarios.json` — contradiction, implicit facts, multi-hop, noise resistance, in-turn correction
+```bash
+# Boot the service
+docker compose up -d --build
+
+# Run all 45 tests
+docker compose exec app pytest tests/ -v
+
+# Run individual test suites
+docker compose exec app pytest tests/test_contract.py -v      # 17 contract tests
+docker compose exec app pytest tests/test_smoke_higgsfield.py -v  # 6 smoke tests (§7 verbatim)
+docker compose exec app pytest tests/test_persistence.py -v    # 2 persistence tests
+docker compose exec app pytest tests/test_concurrency.py -v    # 2 concurrency tests (20 concurrent requests)
+docker compose exec app pytest tests/test_robustness.py -v     # 18 robustness tests (unicode, tool msgs, nullable)
+
+# Run recall quality eval (5 scenarios, 13 probes)
+docker compose exec app python tests/eval.py
+```
 
 ## Environment Variables
 
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `OPENAI_API_KEY` | Yes | For text-embedding-3-small |
-| `ANTHROPIC_API_KEY` | Yes | For Haiku 4.5 extraction/reranking |
+| `ANTHROPIC_API_KEY` | Yes | For Claude Haiku 4.5 extraction/reranking |
 | `MEMORY_AUTH_TOKEN` | No | If set, requires `Authorization: Bearer <token>` |
 | `DATABASE_URL` | No | Auto-configured by docker-compose |
