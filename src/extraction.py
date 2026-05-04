@@ -1,5 +1,6 @@
 """
-Extraction pipeline: extract memories from a turn, embed, check supersession, insert.
+Extraction pipeline: extract memories from a turn, embed, check supersession,
+insert, and build memory graph links.
 
 Called synchronously from POST /turns after raw turn is persisted.
 """
@@ -51,6 +52,19 @@ async def run_extraction(
             )
             continue
 
+    # Step 3: Build memory graph links
+    if len(inserted_ids) > 1:
+        try:
+            await _create_intra_turn_links(inserted_ids)
+        except Exception as e:
+            logger.error(f"Failed to create intra-turn links: {e}")
+
+    if inserted_ids:
+        try:
+            await _create_cross_turn_links(inserted_ids, user_id)
+        except Exception as e:
+            logger.error(f"Failed to create cross-turn links: {e}")
+
     logger.info(
         f"Turn {turn_id}: extracted {len(extracted)}, inserted {len(inserted_ids)}"
     )
@@ -65,7 +79,6 @@ async def _process_single_memory(
 ) -> str | None:
     """Process a single extracted memory: embed, supersession check, insert."""
 
-    # Embed the memory content
     embed_text_str = f"{mem.predicate}: {mem.value}"
     try:
         embedding = embed_text(embed_text_str)
@@ -123,6 +136,97 @@ async def _process_single_memory(
     return memory_id
 
 
+async def _create_intra_turn_links(memory_ids: list[str]) -> None:
+    """Link all memories extracted from the same turn to each other."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        for i, src in enumerate(memory_ids):
+            for tgt in memory_ids[i + 1:]:
+                await conn.execute(
+                    """
+                    INSERT INTO memory_links (source_id, target_id, link_type, strength)
+                    VALUES ($1, $2, 'same_turn', 1.0)
+                    ON CONFLICT (source_id, target_id, link_type) DO NOTHING
+                    """,
+                    uuid.UUID(src),
+                    uuid.UUID(tgt),
+                )
+                # Bidirectional
+                await conn.execute(
+                    """
+                    INSERT INTO memory_links (source_id, target_id, link_type, strength)
+                    VALUES ($1, $2, 'same_turn', 1.0)
+                    ON CONFLICT (source_id, target_id, link_type) DO NOTHING
+                    """,
+                    uuid.UUID(tgt),
+                    uuid.UUID(src),
+                )
+    logger.info(f"Created {len(memory_ids) * (len(memory_ids) - 1)} intra-turn links")
+
+
+async def _create_cross_turn_links(new_ids: list[str], user_id: str) -> None:
+    """
+    Link new memories to semantically similar recent memories for the same user.
+    Uses embedding similarity > 0.7 against the last 20 active memories.
+    """
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        new_id_set = set(new_ids)
+        links_created = 0
+
+        for new_id in new_ids:
+            # Find similar existing memories (not from this batch)
+            similar = await conn.fetch(
+                """
+                SELECT m2.id::text,
+                       1 - (m1.embedding <=> m2.embedding) AS sim
+                FROM memories m1, memories m2
+                WHERE m1.id = $1
+                  AND m2.user_id = $2
+                  AND m2.id != m1.id
+                  AND m2.active = true
+                  AND m2.embedding IS NOT NULL
+                  AND m1.embedding IS NOT NULL
+                  AND 1 - (m1.embedding <=> m2.embedding) > 0.7
+                ORDER BY sim DESC
+                LIMIT 5
+                """,
+                uuid.UUID(new_id),
+                user_id,
+            )
+
+            for row in similar:
+                target_id = row["id"]
+                if target_id in new_id_set:
+                    continue  # Already linked via intra-turn
+                strength = min(1.0, float(row["sim"]))
+                await conn.execute(
+                    """
+                    INSERT INTO memory_links (source_id, target_id, link_type, strength)
+                    VALUES ($1, $2, 'same_topic', $3)
+                    ON CONFLICT (source_id, target_id, link_type) DO NOTHING
+                    """,
+                    uuid.UUID(new_id),
+                    uuid.UUID(target_id),
+                    strength,
+                )
+                # Bidirectional
+                await conn.execute(
+                    """
+                    INSERT INTO memory_links (source_id, target_id, link_type, strength)
+                    VALUES ($1, $2, 'same_topic', $3)
+                    ON CONFLICT (source_id, target_id, link_type) DO NOTHING
+                    """,
+                    uuid.UUID(target_id),
+                    uuid.UUID(new_id),
+                    strength,
+                )
+                links_created += 1
+
+        if links_created > 0:
+            logger.info(f"Created {links_created} cross-turn topic links")
+
+
 async def _check_supersession(
     conn,
     user_id: str,
@@ -132,10 +236,7 @@ async def _check_supersession(
     """
     Check if a new memory supersedes an existing one.
     Returns: (action, superseded_memory_id or None).
-    If "supersede", marks old memory inactive.
     """
-    # Stage 1: Find candidates — same user, same subject, active, user-scoped
-    # Check exact predicate match OR semantic similarity of full embedding
     candidates = await conn.fetch(
         """
         SELECT id, predicate, value, evidence, confidence,
@@ -162,7 +263,6 @@ async def _check_supersession(
     if not candidates:
         return "coexist", None
 
-    # If this is an in-turn correction, supersede the best match
     if new_mem.is_correction:
         best = candidates[0]
         old_id = str(best["id"])
@@ -173,7 +273,6 @@ async def _check_supersession(
         )
         return "supersede", old_id
 
-    # Stage 2: LLM arbiter for each candidate (check best match first)
     for candidate in candidates:
         try:
             decision = arbiter_decide(
@@ -206,7 +305,6 @@ async def _check_supersession(
                 f"matches existing ({reason})"
             )
             return "merge", None
-        # "coexist" — continue checking other candidates
 
     return "coexist", None
 

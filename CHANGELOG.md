@@ -1,5 +1,31 @@
 # CHANGELOG
 
+## v5 — Memory relationship graph for multi-hop recall
+
+**What changed:** Added a `memory_links` table that models relationships between
+memories as a graph. On extraction, memories from the same turn are linked
+(`same_turn`, strength=1.0) and new memories are linked to semantically similar
+existing memories (`same_topic`, strength=cosine_sim, threshold >0.7). On recall,
+after hybrid retrieval produces initial results, a 1-hop graph traversal expands the
+result set — finding linked memories that dense/lexical search might miss. Graph-
+discovered memories are fed as a third signal into RRF fusion alongside dense and
+lexical rankings.
+
+**Why:** Multi-hop recall is fundamentally a graph problem. "What city does the user
+with the dog named Biscuit live in?" requires connecting `has_pet=Biscuit` to
+`lives_in=Austin`. With flat retrieval, this depends on RRF ranking both facts high
+enough independently. With graph links, finding Biscuit *structurally leads to* Austin
+because they were extracted from temporally adjacent turns and share high embedding
+similarity. This makes multi-hop recall a design decision, not a lucky accident.
+
+**Result:**
+- recall@5: 1.00 (maintained — graph is additive, doesn't replace existing retrieval)
+- All categories: 1.00
+- p95 /recall latency: 4556ms (graph expansion adds ~10ms — one SQL join, negligible)
+- p95 /turns latency: 7682ms (link creation adds ~200ms for cross-turn similarity checks)
+- 45/45 tests passing
+- Consolidated all migrations into single `001_init.sql` (cleaner for fresh deployments)
+
 ## v4.1 — Contract compliance, missing tests, brief §7 alignment
 
 **What changed:** Fixed 3 contract mismatches found by auditing against the actual

@@ -39,7 +39,8 @@ graph TB
 
         RECALL[POST /recall] --> REWRITE[Query rewriting<br/>Haiku 4.5]
         REWRITE --> HYBRID[Hybrid retrieval<br/>dense + lexical]
-        HYBRID --> RRF[RRF fusion]
+        HYBRID --> GRAPH[Graph expansion<br/>1-hop traversal]
+        GRAPH --> RRF[RRF fusion<br/>dense + lexical + graph]
         RRF --> RERANK[LLM reranking<br/>Haiku 4.5]
         RERANK --> ASSEMBLE[Context assembly<br/>token budget]
     end
@@ -47,14 +48,17 @@ graph TB
     subgraph "PostgreSQL 16 + pgvector"
         TURNS_T[(turns)]
         MEM_T[(memories<br/>embedding vector 1536<br/>tsv tsvector)]
+        LINKS_T[(memory_links<br/>graph edges)]
     end
 
     INSERT --> MEM_T
+    INSERT --> LINKS_T
     PERSIST --> TURNS_T
     HYBRID --> MEM_T
+    GRAPH --> LINKS_T
 ```
 
-Single FastAPI process backed by one Postgres instance. The ingest path (left) runs synchronously: persist the raw turn, extract structured memories via LLM, embed them, check for supersession against existing facts, and insert. The recall path (right) rewrites the query, runs hybrid retrieval (dense + lexical), fuses via RRF, reranks with an LLM judge, and assembles context under a token budget.
+Single FastAPI process backed by one Postgres instance. The ingest path (left) runs synchronously: persist the raw turn, extract structured memories via LLM, embed them, check for supersession, insert, and build graph links between co-occurring memories. The recall path (right) rewrites the query, runs hybrid retrieval (dense + lexical), expands results via a memory relationship graph (1-hop traversal), fuses all signals via RRF, reranks with an LLM judge, and assembles context under a token budget.
 
 ## Backing Store Choice
 
@@ -78,13 +82,14 @@ On every `POST /turns`:
 
 ## Recall Strategy
 
-`POST /recall` runs a 5-step pipeline:
+`POST /recall` runs a 6-step pipeline:
 
 1. **Query rewriting** — one Haiku call decomposes multi-hop queries into 1-3 sub-queries. "What city does the user with the dog named Biscuit live in?" becomes `["pet name Biscuit", "user residence city"]`.
 2. **Multi-query hybrid retrieval** — each sub-query runs both dense (pgvector cosine, top-30) and lexical (tsvector ts_rank_cd, top-30) retrieval with cross-session scoping: `(scope='user' OR session_id=request.session_id)`.
-3. **RRF fusion** — Reciprocal Rank Fusion (k=60) merges all ranked lists into a single ordering.
-4. **LLM reranking** — Haiku scores the top-20 memories 0-10 for query relevance. Anything below 2 is dropped (noise rejection).
-5. **Context assembly** — token budget (tiktoken, cl100k_base) with priority ordering: (1) user-scoped facts with supersession history inline, (2) query-relevant memories from reranking, (3) recent session turns if budget remains.
+3. **Memory graph expansion** — the top-10 results seed a 1-hop graph traversal over `memory_links`. Memories extracted from the same turn or with high embedding similarity (>0.7) are linked at ingestion time. This turns multi-hop recall from "hope RRF finds both facts" into a structural graph walk. Graph-discovered memories are fed as a third signal into RRF.
+4. **RRF fusion** — Reciprocal Rank Fusion (k=60) merges all ranked lists (dense + lexical + graph) into a single ordering.
+5. **LLM reranking** — Haiku scores the top-20 memories 0-10 for query relevance. Anything below 2 is dropped (noise rejection).
+6. **Context assembly** — token budget (tiktoken, cl100k_base) with priority ordering: (1) user-scoped facts with supersession history inline, (2) query-relevant memories from reranking, (3) recent session turns if budget remains.
 
 When budget is tight, user-scoped facts always win. These are the stable facts a follow-up question most likely depends on. Query-relevant memories come next because they're what the reranker identified as directly useful. Recent turns are lowest priority — they provide conversational continuity but are the first to be cut.
 

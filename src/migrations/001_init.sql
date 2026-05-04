@@ -40,5 +40,22 @@ CREATE TABLE IF NOT EXISTS memories (
 CREATE INDEX IF NOT EXISTS idx_memories_user_active ON memories (user_id, active);
 CREATE INDEX IF NOT EXISTS idx_memories_session     ON memories (session_id);
 CREATE INDEX IF NOT EXISTS idx_memories_tsv         ON memories USING gin (tsv);
--- NOTE: HNSW index on embedding added later (v1+) when rows exist.
--- Using HNSW over IVFFlat because HNSW works on empty tables.
+
+-- HNSW index for vector similarity search (works on empty tables unlike IVFFlat)
+CREATE INDEX IF NOT EXISTS idx_memories_embedding
+    ON memories USING hnsw (embedding vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64);
+
+-- Memory relationship graph: connects co-occurring and related memories
+CREATE TABLE IF NOT EXISTS memory_links (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    source_id   UUID NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    target_id   UUID NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    link_type   TEXT NOT NULL CHECK (link_type IN ('same_turn', 'same_topic', 'temporal')),
+    strength    REAL NOT NULL DEFAULT 1.0 CHECK (strength >= 0.0 AND strength <= 1.0),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_links_source ON memory_links (source_id);
+CREATE INDEX IF NOT EXISTS idx_memory_links_target ON memory_links (target_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_links_pair ON memory_links (source_id, target_id, link_type);

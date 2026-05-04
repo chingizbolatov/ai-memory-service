@@ -141,6 +141,36 @@ async def hybrid_retrieve(
     return result
 
 
+async def graph_expand(
+    conn,
+    seed_ids: list[str],
+    hops: int = 1,
+) -> list[str]:
+    """
+    Expand a set of memory IDs via the memory_links graph.
+    Returns linked memory IDs not already in seed_ids, ranked by link strength.
+    """
+    if not seed_ids:
+        return []
+
+    rows = await conn.fetch(
+        """
+        SELECT DISTINCT target_id::text, MAX(strength) AS max_strength
+        FROM memory_links
+        WHERE source_id = ANY($1::uuid[])
+          AND target_id != ALL($1::uuid[])
+        GROUP BY target_id
+        ORDER BY max_strength DESC
+        LIMIT 15
+        """,
+        seed_ids,
+    )
+
+    expanded = [r["target_id"] for r in rows]
+    logger.info(f"Graph expand: {len(seed_ids)} seeds -> {len(expanded)} linked memories")
+    return expanded
+
+
 async def multi_query_hybrid_retrieve(
     conn,
     query_variants: list[str],
@@ -150,8 +180,8 @@ async def multi_query_hybrid_retrieve(
     limit: int = 20,
 ) -> list[dict]:
     """
-    Multi-query hybrid retrieval: run hybrid per query variant,
-    RRF-fuse all ranked lists, fetch full rows for top-K.
+    Multi-query hybrid retrieval with graph expansion:
+    dense + lexical per query variant + graph traversal, all fused via RRF.
     """
     all_rankings = []
 
@@ -164,6 +194,31 @@ async def multi_query_hybrid_retrieve(
 
     logger.info(f"Multi-query: {len(query_variants)} variants, {len(all_rankings)} rankings")
 
+    # Pre-fuse to get seed IDs for graph expansion
+    pre_fused = rrf_fuse(all_rankings)
+    seed_ids = [doc_id for doc_id, _ in pre_fused[:10]]
+
+    # Graph expansion: find linked memories (1 hop)
+    if seed_ids:
+        graph_ids = await graph_expand(conn, seed_ids)
+        if graph_ids:
+            # Filter to only active memories for this user
+            valid_graph = await conn.fetch(
+                """
+                SELECT id::text FROM memories
+                WHERE id = ANY($1::uuid[])
+                  AND user_id = $2
+                  AND active = true
+                """,
+                graph_ids,
+                user_id,
+            )
+            valid_ids = [r["id"] for r in valid_graph]
+            if valid_ids:
+                all_rankings.append(valid_ids)
+                logger.info(f"Graph added {len(valid_ids)} linked memories to RRF")
+
+    # Final RRF fusion across all signals
     fused = rrf_fuse(all_rankings)
     top_ids = [doc_id for doc_id, _ in fused[:limit]]
 
