@@ -1,5 +1,31 @@
 # CHANGELOG
 
+## v4.1 — Contract compliance, missing tests, brief §7 alignment
+
+**What changed:** Fixed 3 contract mismatches found by auditing against the actual
+challenge brief: (1) `/search` response now returns `{content, score, session_id,
+timestamp, metadata}` matching §3, not our internal triple form; (2) `/turns` now
+accepts and stores `timestamp` field from request; (3) `Message` model accepts
+`name` field for tool messages. Made `user_id` nullable across all request models
+per brief's `"string | null"` spec. Added 23 new tests: `test_persistence.py` (data
+survival, structured memories), `test_concurrency.py` (cross-user bleed with 20
+concurrent requests), `test_robustness.py` (malformed input, unicode/RTL/emoji,
+tool messages, nullable fields, cold sessions). Updated smoke test to match §7 verbatim
+(includes `timestamp`, `metadata`, uses `user-1`).
+
+**Why:** Cross-referencing the actual challenge brief revealed our `/search` shape was
+fundamentally incompatible with their eval harness. The brief also requires `timestamp`
+in `/turns` requests — their smoke test sends it. Missing test files were explicitly
+required by §7: "contract roundtrip, restart persistence, concurrent sessions, malformed
+input."
+
+**Result:**
+- recall@5: 1.00 (maintained)
+- All categories: 1.00
+- Tests: 22 → 45 (all green)
+- §7 smoke test passes verbatim
+- `/search` shape now matches brief §3 exactly
+
 ## v4 — Context assembly, supersession history, README polish
 
 **What changed:** Token-budget context assembly via tiktoken replaces the previous

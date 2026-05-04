@@ -9,24 +9,26 @@ from typing import Any
 class Message(BaseModel):
     role: str
     content: str
+    name: str | None = None
 
 
 class TurnRequest(BaseModel):
     session_id: str
-    user_id: str
+    user_id: str | None = None
     messages: list[Message] = Field(min_length=1)
+    timestamp: str | None = None
     metadata: dict[str, Any] | None = None
 
 
 class RecallRequest(BaseModel):
     session_id: str
-    user_id: str
+    user_id: str | None = None
     query: str
     max_tokens: int = 2000
 
 
 class SearchRequest(BaseModel):
-    user_id: str
+    user_id: str | None = None
     query: str
     limit: int = Field(default=10, ge=1, le=100)
     session_id: str | None = None
@@ -50,14 +52,11 @@ class RecallResponse(BaseModel):
 
 
 class SearchResult(BaseModel):
-    memory_id: str
-    type: str
-    subject: str
-    predicate: str
-    value: str
-    confidence: float
-    evidence: str
+    content: str
     score: float
+    session_id: str
+    timestamp: str
+    metadata: dict[str, Any]
 
 
 class SearchResponse(BaseModel):

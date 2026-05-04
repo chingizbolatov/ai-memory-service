@@ -15,11 +15,13 @@ router = APIRouter()
 async def search_memories(req: SearchRequest):
     pool = await get_pool()
 
+    user_id = req.user_id or ""
+
     # Check if any memories exist
     async with pool.acquire() as conn:
         count = await conn.fetchval(
             "SELECT COUNT(*) FROM memories WHERE user_id = $1 AND active = true",
-            req.user_id,
+            user_id,
         )
 
     if count == 0:
@@ -38,23 +40,31 @@ async def search_memories(req: SearchRequest):
             conn,
             query_text=req.query,
             query_embedding=query_embedding,
-            user_id=req.user_id,
+            user_id=user_id,
             session_id=req.session_id,
             limit=req.limit,
         )
 
     results = [
         SearchResult(
-            memory_id=str(r["id"]),
-            type=r["type"],
-            subject=r["subject"],
-            predicate=r["predicate"],
-            value=r["value"],
-            confidence=r["confidence"],
-            evidence=r["evidence"],
+            content=_format_memory_content(r),
             score=round(r["rrf_score"], 4),
+            session_id=r["session_id"],
+            timestamp=r["created_at"].isoformat(),
+            metadata={
+                "type": r["type"],
+                "subject": r["subject"],
+                "predicate": r["predicate"],
+                "confidence": r["confidence"],
+            },
         )
         for r in rows
     ]
 
     return SearchResponse(results=results)
+
+
+def _format_memory_content(row: dict) -> str:
+    """Format a memory row into a content string for search results."""
+    pred = row["predicate"].replace("_", " ")
+    return f"{pred}: {row['value']} (evidence: \"{row['evidence']}\")"

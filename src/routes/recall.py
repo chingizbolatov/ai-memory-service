@@ -16,11 +16,12 @@ router = APIRouter()
 @router.post("/recall", response_model=RecallResponse)
 async def recall_memories(req: RecallRequest):
     pool = await get_pool()
+    user_id = req.user_id or ""
 
     async with pool.acquire() as conn:
         count = await conn.fetchval(
             "SELECT COUNT(*) FROM memories WHERE user_id = $1 AND active = true",
-            req.user_id,
+            user_id,
         )
 
     if count == 0:
@@ -46,7 +47,7 @@ async def recall_memories(req: RecallRequest):
             conn,
             query_variants=query_variants,
             query_embeddings=query_embeddings,
-            user_id=req.user_id,
+            user_id=user_id,
             session_id=req.session_id,
             limit=20,
         )
@@ -71,7 +72,7 @@ async def recall_memories(req: RecallRequest):
             query=req.query,
             max_tokens=req.max_tokens,
             conn=conn,
-            user_id=req.user_id,
+            user_id=user_id,
             session_id=req.session_id,
         )
 
