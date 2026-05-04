@@ -115,6 +115,29 @@ Rules:
 - If predicates match and values differ for something additive (has_pet, allergic_to, likes), choose "coexist".
 - If the values are essentially the same fact, choose "merge"."""
 
+REWRITER_SYSTEM = """\
+You expand a user query into 1-3 retrieval queries to find relevant memories in a memory store.
+Return ONLY valid JSON: {"queries": ["...", ...]}.
+
+Rules:
+- If the query is multi-hop ("user with the dog named Biscuit lives where?"), decompose into sub-queries: ["pet name Biscuit", "user residence city"].
+- If the query is short or context-poor, add 1 paraphrase.
+- If the query is already specific and concrete, return it unchanged as a single-element array.
+- Maximum 3 queries. Keep each query concise (under 15 words)."""
+
+RERANKER_SYSTEM = """\
+Score how relevant each memory is to the user's query. Return ONLY valid JSON.
+Format: {"scores": [{"index": 0, "score": 8, "reason": "..."}, ...]}
+
+Scoring guide:
+- 9-10: Directly answers the query
+- 6-8: Strongly relevant, provides useful context
+- 3-5: Tangentially related
+- 1-2: Barely relevant
+- 0: Completely irrelevant to the query
+
+Be strict. If a memory has nothing to do with the query, score it 0."""
+
 
 @dataclass
 class ExtractedMemory:
@@ -138,11 +161,24 @@ def _get_client() -> anthropic.Anthropic:
     return _client
 
 
+def _parse_json_response(text: str) -> dict | list | None:
+    """Parse JSON from LLM response, stripping markdown code fences if present."""
+    text = text.strip()
+    if text.startswith("```"):
+        lines = text.split("\n")
+        lines = [l for l in lines if not l.strip().startswith("```")]
+        text = "\n".join(lines).strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        logger.warning(f"Failed to parse JSON: {text[:200]}")
+        return None
+
+
 def extract_memories(messages: list[dict]) -> list[ExtractedMemory]:
     """Extract structured memories from conversation messages using Haiku 4.5."""
     client = _get_client()
 
-    # Format messages for the API
     formatted = "\n".join(
         f"[{m['role']}]: {m['content']}" for m in messages
     )
@@ -159,7 +195,6 @@ def extract_memories(messages: list[dict]) -> list[ExtractedMemory]:
         ],
     )
 
-    # Parse tool use response
     for block in response.content:
         if block.type == "tool_use" and block.name == "record_memories":
             raw_memories = block.input.get("memories", [])
@@ -210,21 +245,87 @@ def arbiter_decide(
         messages=[{"role": "user", "content": prompt}],
     )
 
-    text = response.content[0].text.strip()
-    # Strip markdown code fences if present
-    if text.startswith("```"):
-        lines = text.split("\n")
-        # Remove first line (```json) and last line (```)
-        lines = [l for l in lines if not l.strip().startswith("```")]
-        text = "\n".join(lines).strip()
-
-    # Parse JSON from response
-    try:
-        result = json.loads(text)
-        if result.get("action") not in ("supersede", "coexist", "merge"):
-            logger.warning(f"Arbiter returned unexpected action: {result}")
-            return {"action": "coexist", "reason": "fallback: unexpected arbiter response"}
-        return result
-    except json.JSONDecodeError:
-        logger.warning(f"Arbiter returned non-JSON: {text}")
+    result = _parse_json_response(response.content[0].text)
+    if result is None or result.get("action") not in ("supersede", "coexist", "merge"):
+        logger.warning(f"Arbiter returned unexpected: {response.content[0].text[:200]}")
         return {"action": "coexist", "reason": "fallback: could not parse arbiter response"}
+    return result
+
+
+def rewrite_query(query: str) -> list[str]:
+    """Expand a query into 1-3 retrieval variants using Haiku."""
+    client = _get_client()
+
+    response = client.messages.create(
+        model="claude-haiku-4-5-20251001",
+        max_tokens=256,
+        temperature=0,
+        system=REWRITER_SYSTEM,
+        messages=[{"role": "user", "content": f"Query: {query}"}],
+    )
+
+    result = _parse_json_response(response.content[0].text)
+    if result is None or "queries" not in result:
+        logger.warning(f"Rewriter failed, using original query")
+        return [query]
+
+    queries = result["queries"][:3]  # Max 3
+    if not queries:
+        return [query]
+
+    logger.info(f"Query rewritten: {query!r} -> {queries}")
+    return queries
+
+
+def rerank_memories(query: str, memories: list[dict], min_score: int = 2) -> list[dict]:
+    """
+    Rerank memories by relevance to query using Haiku LLM-as-judge.
+    Returns memories sorted by score, filtered by min_score.
+    """
+    if not memories:
+        return []
+
+    client = _get_client()
+
+    # Format memories for the prompt
+    memory_lines = []
+    for i, m in enumerate(memories):
+        memory_lines.append(
+            f"{i}. {m['predicate']}: {m['value']} (evidence: \"{m['evidence']}\")"
+        )
+    memories_text = "\n".join(memory_lines)
+
+    response = client.messages.create(
+        model="claude-haiku-4-5-20251001",
+        max_tokens=1024,
+        temperature=0,
+        system=RERANKER_SYSTEM,
+        messages=[
+            {"role": "user", "content": f"Query: {query}\n\nMemories:\n{memories_text}"}
+        ],
+    )
+
+    result = _parse_json_response(response.content[0].text)
+    if result is None or "scores" not in result:
+        logger.warning("Reranker failed, returning original order")
+        return memories
+
+    # Map scores to memories
+    score_map = {}
+    for entry in result["scores"]:
+        idx = entry.get("index", -1)
+        score = entry.get("score", 0)
+        if 0 <= idx < len(memories):
+            score_map[idx] = score
+
+    # Attach scores and filter
+    scored = []
+    for i, m in enumerate(memories):
+        m_copy = dict(m)
+        m_copy["rerank_score"] = score_map.get(i, 0)
+        if m_copy["rerank_score"] >= min_score:
+            scored.append(m_copy)
+
+    scored.sort(key=lambda x: x["rerank_score"], reverse=True)
+    logger.info(f"Reranked: {len(memories)} -> {len(scored)} (min_score={min_score})")
+    return scored

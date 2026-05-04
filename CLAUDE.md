@@ -491,9 +491,9 @@ Rules:
 
 > Update this section every session. Keep it short — what's done, what's next, what's broken.
 
-**Version:** v0 (not started)
-**Last commit:** —
-**Recall@5 on fixture:** — (no fixture yet)
-**Working endpoints:** none yet
-**Known issues:** none yet
-**Next task:** see ITERATION_PLAN.md → v0 checklist
+**Version:** v4 (complete)
+**Last commit:** feat(recall): query rewriting, LLM reranking, context assembly
+**Recall@5 on fixture:** 1.00 (all categories)
+**Working endpoints:** all 7 — health, turns, recall, search, users/memories, delete session, delete user
+**Known issues:** recall p95 ~4s (3 Haiku calls per recall — acceptable, under 60s)
+**Next task:** Final submission — run checklist, push

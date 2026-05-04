@@ -1,5 +1,5 @@
 """
-Retrieval module: dense, lexical, and RRF fusion.
+Retrieval module: dense, lexical, RRF fusion, and multi-query hybrid.
 
 Shared by /recall and /search endpoints.
 """
@@ -17,10 +17,7 @@ async def dense_retrieve(
     session_id: str | None,
     limit: int = 30,
 ) -> list[tuple[str, float]]:
-    """
-    Dense (cosine similarity) retrieval over memories.
-    Returns list of (memory_id, score) sorted by relevance.
-    """
+    """Dense (cosine similarity) retrieval. Returns (memory_id, score) pairs."""
     if session_id:
         rows = await conn.fetch(
             """
@@ -63,10 +60,7 @@ async def lexical_retrieve(
     session_id: str | None,
     limit: int = 30,
 ) -> list[tuple[str, float]]:
-    """
-    Lexical (tsvector/BM25-like) retrieval over memories.
-    Returns list of (memory_id, score) sorted by relevance.
-    """
+    """Lexical (tsvector/BM25-like) retrieval. Returns (memory_id, score) pairs."""
     if session_id:
         rows = await conn.fetch(
             """
@@ -106,10 +100,7 @@ def rrf_fuse(
     rankings: list[list[str]],
     k: int = 60,
 ) -> list[tuple[str, float]]:
-    """
-    Reciprocal Rank Fusion across multiple ranked lists.
-    Returns list of (memory_id, rrf_score) sorted descending by score.
-    """
+    """Reciprocal Rank Fusion across multiple ranked lists."""
     scores: dict[str, float] = defaultdict(float)
     for ranking in rankings:
         for rank, doc_id in enumerate(ranking, start=1):
@@ -125,33 +116,61 @@ async def hybrid_retrieve(
     session_id: str | None,
     limit: int = 20,
 ) -> list[dict]:
-    """
-    Full hybrid retrieval: dense + lexical + RRF fusion, then fetch full rows.
-    Returns list of memory row dicts with added 'rrf_score'.
-    """
-    # Run both retrievals
+    """Single-query hybrid retrieval: dense + lexical + RRF, fetch full rows."""
     dense_results = await dense_retrieve(conn, query_embedding, user_id, session_id)
     lexical_results = await lexical_retrieve(conn, query_text, user_id, session_id)
 
-    logger.info(
-        f"Retrieval: dense={len(dense_results)}, lexical={len(lexical_results)}"
-    )
-
-    # Extract ranked ID lists for RRF
     dense_ids = [doc_id for doc_id, _ in dense_results]
     lexical_ids = [doc_id for doc_id, _ in lexical_results]
 
-    # Fuse
     fused = rrf_fuse([dense_ids, lexical_ids])
     top_ids = [doc_id for doc_id, _ in fused[:limit]]
 
     if not top_ids:
         return []
 
-    # Fetch full rows for top-K
     rows = await fetch_memories_by_ids(conn, top_ids)
+    score_map = dict(fused)
+    result = []
+    for r in rows:
+        row_dict = dict(r)
+        row_dict["rrf_score"] = score_map.get(str(r["id"]), 0.0)
+        result.append(row_dict)
 
-    # Attach RRF scores and sort by fused rank
+    result.sort(key=lambda x: x["rrf_score"], reverse=True)
+    return result
+
+
+async def multi_query_hybrid_retrieve(
+    conn,
+    query_variants: list[str],
+    query_embeddings: list[list[float]],
+    user_id: str,
+    session_id: str | None,
+    limit: int = 20,
+) -> list[dict]:
+    """
+    Multi-query hybrid retrieval: run hybrid per query variant,
+    RRF-fuse all ranked lists, fetch full rows for top-K.
+    """
+    all_rankings = []
+
+    for query_text, query_embedding in zip(query_variants, query_embeddings):
+        dense_results = await dense_retrieve(conn, query_embedding, user_id, session_id)
+        lexical_results = await lexical_retrieve(conn, query_text, user_id, session_id)
+
+        all_rankings.append([doc_id for doc_id, _ in dense_results])
+        all_rankings.append([doc_id for doc_id, _ in lexical_results])
+
+    logger.info(f"Multi-query: {len(query_variants)} variants, {len(all_rankings)} rankings")
+
+    fused = rrf_fuse(all_rankings)
+    top_ids = [doc_id for doc_id, _ in fused[:limit]]
+
+    if not top_ids:
+        return []
+
+    rows = await fetch_memories_by_ids(conn, top_ids)
     score_map = dict(fused)
     result = []
     for r in rows:

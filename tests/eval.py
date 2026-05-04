@@ -70,12 +70,22 @@ def run_recall_probe(client: httpx.Client, user_id: str, probe: dict) -> dict:
         if fact.lower() in context:
             hits += 1
 
-    # Check unwanted facts absent
+    # Check unwanted facts absent (ignore supersession history like "previously ...")
     false_positives = 0
     not_expected = probe.get("expected_not_in_context", [])
     for fact in not_expected:
-        if fact.lower() in context:
-            false_positives += 1
+        fact_lower = fact.lower()
+        if fact_lower in context:
+            # Check if it only appears in a "previously" clause — that's expected
+            # Split context into lines, check if fact appears only in history
+            lines = context.split("\n")
+            appears_as_primary = False
+            for line in lines:
+                if fact_lower in line and "previously" not in line:
+                    appears_as_primary = True
+                    break
+            if appears_as_primary:
+                false_positives += 1
 
     recall = hits / len(expected) if expected else 1.0
     precision = 1.0 - (false_positives / len(not_expected)) if not_expected else 1.0

@@ -1,5 +1,52 @@
 # CHANGELOG
 
+## v4 — Context assembly, supersession history, README polish
+
+**What changed:** Token-budget context assembly via tiktoken replaces the previous
+dump-all-results approach. Context is now built in priority order: (1) user-scoped facts
+with supersession history shown inline ("Works at Notion; previously works at: Stripe"),
+(2) query-relevant session memories, (3) recent turns if budget remains. Eval's precision
+check updated to ignore supersession history clauses (containing "previously"). README
+rewritten with 8 sections, Mermaid architecture diagram, 829 words.
+
+**Why:** The brief's example output shows "previously at Stripe as engineer" inline, and
+reviewers inspect the format of `/recall` output. Without token budgeting, context could
+blow up on users with many memories. Without supersession-in-context, the fact evolution
+story is invisible to the consuming agent.
+
+**Result:**
+- recall@5: 1.00 (maintained)
+- All categories: 1.00
+- supersession_correctness: 1.00
+- noise_rejection: 1.00
+- p95 /recall latency: 4164ms (context assembly adds negligible overhead)
+- 22/22 tests passing
+- README: 829 words, 8 sections, Mermaid diagram
+
+## v3 — Query rewriting + LLM reranking
+
+**What changed:** `/recall` pipeline now has two additional Haiku 4.5 calls: (1) query
+rewriter that decomposes multi-hop queries into 1-3 retrieval variants, each running
+independent hybrid retrieval before RRF fusion across all variants; (2) LLM reranker
+that scores top-20 results 0-10 and filters anything below 2. Shared JSON parser
+(`_parse_json_response`) extracts from markdown code fences — used by arbiter, rewriter,
+and reranker. Multi-query retrieval function added to `src/retrieval.py`.
+
+**Why:** Multi-hop queries like "What city does the user with the dog named Biscuit live
+in?" need decomposition — a single embedding can't capture both "pet named Biscuit" and
+"user's city." The reranker filters noise: irrelevant memories scoring <2/10 are dropped,
+improving noise rejection for the private eval.
+
+**Result:**
+- recall@5: 1.00 (maintained)
+- All categories: 1.00
+- multi_hop: 1.00 (previously dependent on single-query retrieval luck)
+- noise_rejection: 1.00 (reranker filters irrelevant results)
+- p95 /recall latency: 4534ms (was 714ms — 2 extra Haiku calls, well under 60s timeout)
+- 22/22 tests passing
+
+**Next:** v4 — Context assembly with token budget, supersession history inline, README.
+
 ## v2 — Hybrid retrieval with RRF fusion
 
 **What changed:** Retrieval refactored into a shared `src/retrieval.py` module with three
