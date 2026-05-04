@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Edit(/.claude/skills/discovery/**)",
+      "Edit(/.claude/skills/audit-plan/**)",
+      "Edit(/.claude/skills/audit-code/**)",
+      "Edit(/.claude/skills/commit/**)",
+      "Bash(git init:*)"
+    ]
+  }
+}
