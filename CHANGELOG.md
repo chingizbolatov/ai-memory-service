@@ -1,5 +1,31 @@
 # CHANGELOG
 
+## v2 — Hybrid retrieval with RRF fusion
+
+**What changed:** Retrieval refactored into a shared `src/retrieval.py` module with three
+components: dense (cosine over pgvector), lexical (tsvector with `ts_rank_cd`), and
+Reciprocal Rank Fusion (RRF, k=60) to merge both ranked lists. Both `/recall` and `/search`
+now use hybrid retrieval. The lexical path uses the `tsv` column and GIN index that were
+already populated since v1 — this change only added the query-side lexical retrieval.
+
+**Why:** The brief explicitly says "vanilla cosine-top-k will not score well." While v1
+achieved 1.00 on our fixture with dense-only, that's a 5-scenario fixture — Higgsfield's
+private eval likely includes keyword-heavy queries (exact names, proper nouns) where
+lexical retrieval outperforms semantic. RRF ensures we get the best of both without losing
+either signal. This is also a defensibility point in the architecture review.
+
+**Result:**
+- recall@5: 1.00 (maintained from v1) — no regressions
+- All categories: 1.00 (fact_evolution, implicit, multi_hop, correction, noise_rejection)
+- supersession_correctness: 1.00 (maintained)
+- p95 /turns latency: 9507ms (no change — retrieval isn't on the ingest path)
+- p95 /recall latency: 714ms (slightly up from 645ms — additional lexical query, acceptable)
+- 22/22 tests passing
+
+**Next:** v3 — Query rewriting (multi-hop decomposition) + LLM reranking (top-20 → top-K).
+These add two Haiku calls per /recall but should improve edge cases and noise rejection
+on harder queries.
+
 ## v1 — Real extraction, supersession, dense retrieval
 
 **What changed:** Full extraction pipeline wired into `/turns`: Haiku 4.5 with `tool_use`

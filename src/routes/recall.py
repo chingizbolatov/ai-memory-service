@@ -6,6 +6,7 @@ from loguru import logger
 from src.db import get_pool
 from src.models import RecallRequest, RecallResponse, Citation
 from src.llm.openai_client import embed_text
+from src.retrieval import hybrid_retrieve
 
 router = APIRouter()
 
@@ -31,33 +32,21 @@ async def recall_memories(req: RecallRequest):
         logger.error(f"Query embedding failed: {e}")
         return RecallResponse(context="", citations=[])
 
-    # Dense retrieval with cross-session filter
-    # user-scoped memories cross sessions; session-scoped stay within session
+    # Hybrid retrieval: dense + lexical + RRF fusion
     async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT m.id, m.type, m.subject, m.predicate, m.value,
-                   m.confidence, m.evidence, m.source_turn, m.scope,
-                   m.created_at, m.supersedes,
-                   1 - (m.embedding <=> $1::vector) AS score
-            FROM memories m
-            WHERE m.user_id = $2
-              AND m.active = true
-              AND (m.scope = 'user' OR m.session_id = $3)
-              AND m.embedding IS NOT NULL
-            ORDER BY m.embedding <=> $1::vector
-            LIMIT 20
-            """,
-            str(query_embedding),
-            req.user_id,
-            req.session_id,
+        rows = await hybrid_retrieve(
+            conn,
+            query_text=req.query,
+            query_embedding=query_embedding,
+            user_id=req.user_id,
+            session_id=req.session_id,
+            limit=20,
         )
 
     if not rows:
         return RecallResponse(context="", citations=[])
 
     # Build context markdown
-    # Priority 1: stable user facts
     user_facts = [r for r in rows if r["scope"] == "user"]
     session_facts = [r for r in rows if r["scope"] == "session"]
 
@@ -71,7 +60,7 @@ async def recall_memories(req: RecallRequest):
             context_parts.append(line)
             citations.append(Citation(
                 turn_id=str(r["source_turn"]),
-                score=round(float(r["score"]), 4),
+                score=round(r["rrf_score"], 4),
                 snippet=r["evidence"],
             ))
 
@@ -83,7 +72,7 @@ async def recall_memories(req: RecallRequest):
             context_parts.append(line)
             citations.append(Citation(
                 turn_id=str(r["source_turn"]),
-                score=round(float(r["score"]), 4),
+                score=round(r["rrf_score"], 4),
                 snippet=r["evidence"],
             ))
 
@@ -97,7 +86,6 @@ def _format_fact(row) -> str:
     pred = row["predicate"].replace("_", " ")
     value = row["value"]
 
-    # Make common predicates read naturally
     predicate_formats = {
         "works_at": f"Works at {value}",
         "role_at_work": f"Role: {value}",

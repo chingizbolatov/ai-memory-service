@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from fastapi import APIRouter
+from loguru import logger
 
 from src.db import get_pool
 from src.models import SearchRequest, SearchResponse, SearchResult
 from src.llm.openai_client import embed_text
-from loguru import logger
+from src.retrieval import hybrid_retrieve
 
 router = APIRouter()
 
@@ -31,42 +32,16 @@ async def search_memories(req: SearchRequest):
         logger.error(f"Search embedding failed: {e}")
         return SearchResponse(results=[])
 
-    # Dense retrieval with optional session filter
+    # Hybrid retrieval: dense + lexical + RRF
     async with pool.acquire() as conn:
-        if req.session_id:
-            rows = await conn.fetch(
-                """
-                SELECT id, type, subject, predicate, value, confidence, evidence,
-                       1 - (embedding <=> $1::vector) AS score
-                FROM memories
-                WHERE user_id = $2
-                  AND active = true
-                  AND (scope = 'user' OR session_id = $3)
-                  AND embedding IS NOT NULL
-                ORDER BY embedding <=> $1::vector
-                LIMIT $4
-                """,
-                str(query_embedding),
-                req.user_id,
-                req.session_id,
-                req.limit,
-            )
-        else:
-            rows = await conn.fetch(
-                """
-                SELECT id, type, subject, predicate, value, confidence, evidence,
-                       1 - (embedding <=> $1::vector) AS score
-                FROM memories
-                WHERE user_id = $2
-                  AND active = true
-                  AND embedding IS NOT NULL
-                ORDER BY embedding <=> $1::vector
-                LIMIT $3
-                """,
-                str(query_embedding),
-                req.user_id,
-                req.limit,
-            )
+        rows = await hybrid_retrieve(
+            conn,
+            query_text=req.query,
+            query_embedding=query_embedding,
+            user_id=req.user_id,
+            session_id=req.session_id,
+            limit=req.limit,
+        )
 
     results = [
         SearchResult(
@@ -77,7 +52,7 @@ async def search_memories(req: SearchRequest):
             value=r["value"],
             confidence=r["confidence"],
             evidence=r["evidence"],
-            score=round(float(r["score"]), 4),
+            score=round(r["rrf_score"], 4),
         )
         for r in rows
     ]
