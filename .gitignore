@@ -16,6 +16,9 @@ venv/
 .DS_Store
 Thumbs.db
 
+# Generated
+eval_results.json
+
 # IDE
 .idea/
 .vscode/

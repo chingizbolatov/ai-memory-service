@@ -1,0 +1,207 @@
+{
+  "scenarios": [
+    {
+      "id": "contradiction-employment",
+      "description": "User changes jobs across sessions. Supersession must mark old fact inactive.",
+      "user_id": "fixture-user-1",
+      "turns": [
+        {
+          "session_id": "s1",
+          "messages": [
+            {"role": "user", "content": "I work at Stripe as a senior engineer. Been there about 2 years now."},
+            {"role": "assistant", "content": "Nice! Stripe is a great company. What kind of work do you do there?"}
+          ]
+        },
+        {
+          "session_id": "s3",
+          "messages": [
+            {"role": "user", "content": "I just joined Notion as a PM. Started Monday. Big career change from engineering."},
+            {"role": "assistant", "content": "Congratulations on the new role! That's quite a shift from engineering to product management."}
+          ]
+        }
+      ],
+      "probes": [
+        {
+          "id": "contradiction-1",
+          "session_id": "s4",
+          "query": "Where does the user work now?",
+          "expected_in_context": ["Notion"],
+          "expected_not_in_context": ["Stripe"],
+          "category": "fact_evolution"
+        },
+        {
+          "id": "contradiction-2",
+          "session_id": "s4",
+          "query": "What is the user's current role?",
+          "expected_in_context": ["PM"],
+          "expected_not_in_context": [],
+          "category": "fact_evolution"
+        },
+        {
+          "id": "contradiction-memories",
+          "type": "memories_inspection",
+          "expected_active": {"works_at": "Notion"},
+          "expected_inactive": {"works_at": "Stripe"},
+          "category": "supersession"
+        }
+      ]
+    },
+    {
+      "id": "implicit-facts",
+      "description": "Extract implicit facts from casual conversation. Pet name, workplace, routine.",
+      "user_id": "fixture-user-2",
+      "turns": [
+        {
+          "session_id": "s1",
+          "messages": [
+            {"role": "user", "content": "Had a great morning walking Biscuit before my standup at Notion. The park near our place in Brooklyn was beautiful today."},
+            {"role": "assistant", "content": "Sounds like a lovely morning! Brooklyn parks are great for dog walks."}
+          ]
+        }
+      ],
+      "probes": [
+        {
+          "id": "implicit-1",
+          "session_id": "s2",
+          "query": "Does the user have a pet? What's the pet's name?",
+          "expected_in_context": ["Biscuit"],
+          "expected_not_in_context": [],
+          "category": "implicit_extraction"
+        },
+        {
+          "id": "implicit-2",
+          "session_id": "s2",
+          "query": "Where does the user work?",
+          "expected_in_context": ["Notion"],
+          "expected_not_in_context": [],
+          "category": "implicit_extraction"
+        },
+        {
+          "id": "implicit-3",
+          "session_id": "s2",
+          "query": "Where does the user live?",
+          "expected_in_context": ["Brooklyn"],
+          "expected_not_in_context": [],
+          "category": "implicit_extraction"
+        }
+      ]
+    },
+    {
+      "id": "multi-hop",
+      "description": "Facts spread across multiple turns. Recall must combine them.",
+      "user_id": "fixture-user-3",
+      "turns": [
+        {
+          "session_id": "s1",
+          "messages": [
+            {"role": "user", "content": "My dog Biscuit is a golden retriever. She's 3 years old."},
+            {"role": "assistant", "content": "Golden retrievers are wonderful! Biscuit must be so playful at 3."}
+          ]
+        },
+        {
+          "session_id": "s2",
+          "messages": [
+            {"role": "user", "content": "We just moved to Austin, Texas last month. Still getting used to the heat."},
+            {"role": "assistant", "content": "Austin is great but the summers can be brutal! How's Biscuit handling it?"}
+          ]
+        },
+        {
+          "session_id": "s3",
+          "messages": [
+            {"role": "user", "content": "I'm a vegetarian and also allergic to shellfish. Finding restaurants in Austin has been interesting."},
+            {"role": "assistant", "content": "Austin actually has a great food scene for vegetarians! Just be careful with Tex-Mex shellfish dishes."}
+          ]
+        }
+      ],
+      "probes": [
+        {
+          "id": "multihop-1",
+          "session_id": "s4",
+          "query": "What city does the user with the dog named Biscuit live in?",
+          "expected_in_context": ["Austin"],
+          "expected_not_in_context": [],
+          "category": "multi_hop"
+        },
+        {
+          "id": "multihop-2",
+          "session_id": "s4",
+          "query": "What dietary restrictions does the user have?",
+          "expected_in_context": ["vegetarian", "shellfish"],
+          "expected_not_in_context": [],
+          "category": "multi_hop"
+        }
+      ]
+    },
+    {
+      "id": "noise-resistance",
+      "description": "Conversations about technical debugging only. No personal facts to extract.",
+      "user_id": "fixture-user-4",
+      "turns": [
+        {
+          "session_id": "s1",
+          "messages": [
+            {"role": "user", "content": "I'm getting a weird React error: 'Cannot update a component while rendering a different component'. It happens when I call setState inside useEffect."},
+            {"role": "assistant", "content": "That's a common React issue. The error occurs when you trigger a state update in a parent during a child's render. Try wrapping the setState in a useEffect or moving it to an event handler."}
+          ]
+        },
+        {
+          "session_id": "s1",
+          "messages": [
+            {"role": "user", "content": "Fixed it by moving the state update to useEffect with proper deps. Thanks!"},
+            {"role": "assistant", "content": "Great, glad that worked! The dependency array is key for useEffect."}
+          ]
+        }
+      ],
+      "probes": [
+        {
+          "id": "noise-1",
+          "session_id": "s2",
+          "query": "What kind of car does the user drive?",
+          "expected_in_context": [],
+          "expected_not_in_context": [],
+          "category": "noise_rejection"
+        },
+        {
+          "id": "noise-2",
+          "session_id": "s2",
+          "query": "Where does the user live?",
+          "expected_in_context": [],
+          "expected_not_in_context": [],
+          "category": "noise_rejection"
+        }
+      ]
+    },
+    {
+      "id": "in-turn-correction",
+      "description": "User corrects themselves within a single turn. Only the corrected fact should be active.",
+      "user_id": "fixture-user-5",
+      "turns": [
+        {
+          "session_id": "s1",
+          "messages": [
+            {"role": "user", "content": "I work at Stripe — sorry, I meant Notion. Just started there as a designer."},
+            {"role": "assistant", "content": "No worries! Congrats on the new role at Notion as a designer."}
+          ]
+        }
+      ],
+      "probes": [
+        {
+          "id": "correction-1",
+          "session_id": "s2",
+          "query": "Where does the user work?",
+          "expected_in_context": ["Notion"],
+          "expected_not_in_context": ["Stripe"],
+          "category": "correction"
+        },
+        {
+          "id": "correction-2",
+          "session_id": "s2",
+          "query": "What is the user's role?",
+          "expected_in_context": ["designer"],
+          "expected_not_in_context": [],
+          "category": "correction"
+        }
+      ]
+    }
+  ]
+}
