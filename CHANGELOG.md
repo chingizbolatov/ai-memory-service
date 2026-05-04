@@ -1,5 +1,37 @@
 # CHANGELOG
 
+## v1 — Real extraction, supersession, dense retrieval
+
+**What changed:** Full extraction pipeline wired into `/turns`: Haiku 4.5 with `tool_use`
+extracts structured memories (type, subject, predicate, value, confidence, evidence, scope),
+OpenAI `text-embedding-3-small` embeds each memory, and an LLM arbiter handles supersession
+(supersede/coexist/merge). `/recall` now does dense cosine retrieval over the memories table
+with cross-session scoping (`scope='user'` facts cross sessions, `scope='session'` stays local).
+Context formatted as `## Known facts about this user` + `## Relevant from recent conversations`.
+HNSW index added for vector similarity search.
+
+**Why:** The brief says "raw-message-in-vector-DB-out is not extraction" and
+"/users/{user_id}/memories is inspected by humans." v0 had empty memories — a red flag.
+The fixture's contradiction scenario (Stripe→Notion) proved supersession was essential:
+without it, both old and new facts appeared in context (precision=0.00 on that probe).
+Also fixed: Haiku's arbiter was returning JSON inside markdown code fences (`\`\`\`json`),
+which caused `json.loads()` to fail silently and skip all supersession decisions.
+
+**Result:**
+- recall@5: 1.00 (was 0.00 in v0) — all categories hitting perfectly
+- fact_evolution: 1.00 — Stripe superseded by Notion, "PM" replaces "senior engineer"
+- implicit_extraction: 1.00 — "walking Biscuit" → has_pet=Biscuit, works_at=Notion, lives_in=Brooklyn
+- multi_hop: 1.00 — dog name + city found across sessions
+- correction: 1.00 — in-turn "Stripe — sorry, Notion" handled correctly
+- noise_rejection: 1.00 — debug-only conversations return empty context
+- supersession_correctness: 1.00 (was 0.00) — 4 active, 2 inactive for contradiction scenario
+- p95 /turns latency: 7114ms (LLM extraction + embedding + arbiter)
+- p95 /recall latency: 645ms (embedding query)
+- 22/22 tests passing
+
+**Next:** v2 — Hybrid retrieval with RRF (lexical + dense). Currently retrieval is
+dense-only; keyword-heavy queries (exact names, places) may degrade on harder fixtures.
+
 ## v0 — Skeleton, contract, baseline
 
 **What changed:** Initial scaffold. FastAPI + Postgres 16 + pgvector. All 7 endpoints

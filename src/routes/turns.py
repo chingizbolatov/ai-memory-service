@@ -34,6 +34,16 @@ async def ingest_turn(req: TurnRequest):
         f"Turn {turn_id} ingested for user={req.user_id} session={req.session_id}"
     )
 
-    # v0: no extraction yet. v1 will add extraction pipeline here.
+    # Run extraction pipeline (synchronous — required by contract)
+    from src.extraction import run_extraction
+
+    messages_dicts = [m.model_dump() for m in req.messages]
+    inserted = await run_extraction(
+        turn_id=turn_id,
+        session_id=req.session_id,
+        user_id=req.user_id,
+        messages=messages_dicts,
+    )
+    logger.info(f"Turn {turn_id}: {len(inserted)} memories created")
 
     return TurnResponse(id=turn_id)

@@ -15,6 +15,7 @@ from src.routes import turns, recall, search, users, sessions
 
 # --- Logging setup ---
 logger.remove()
+logger.configure(extra={"request_id": "system"})
 logger.add(
     sys.stderr,
     format="<green>{time:HH:mm:ss}</green> | <level>{level:<7}</level> | {extra[request_id]} | {message}",
